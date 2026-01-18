@@ -1,0 +1,155 @@
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+import matplotlib.pyplot as plt
+import math
+
+
+BATCH_SIZE = 32
+LEARNING_RATE = 0.001
+EPOCHS = 3 
+IMG_SIZE = 28
+PATCH_SIZE = 7
+IN_CHANNELS = 1
+EMBED_DIM = 64
+NUM_HEADS = 4
+DEPTH = 3
+NUM_CLASSES = 10
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
+transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize((0.1307,), (0.3081,))
+])
+train_dataset = datasets.MNIST(root='./data', train=True, download=True, transform=transform)
+train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
+
+
+class PositionalEncoding(nn.Module):
+    def __init__(self, embed_dim, seq_len):
+        super().__init__()
+        self.pos_emb = nn.Parameter(torch.randn(1, seq_len + 1, embed_dim))
+
+class MultiHeadAttention(nn.Module):
+    def __init__(self, embed_dim, num_heads):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        self.qkv = nn.Linear(embed_dim, embed_dim * 3)
+        self.fc_out = nn.Linear(embed_dim, embed_dim)
+    def forward(self, x):
+        N, seq_len, embed_dim = x.shape
+        qkv = self.qkv(x).reshape(N, seq_len, 3, self.num_heads, self.head_dim).permute(2,0,3,1,4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        attn = F.scaled_dot_product_attention(q, k, v)
+        attn = attn.permute(0,2,1,3).reshape(N, seq_len, embed_dim)
+        return self.fc_out(attn)
+
+class FeedForward(nn.Module):
+    def __init__(self, embed_dim, hidden_dim):
+        super().__init__()
+        self.fc1 = nn.Linear(embed_dim, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, embed_dim)
+        self.dropout = nn.Dropout(0.1)
+    def forward(self, x):
+        x = F.gelu(self.fc1(x))
+        x = self.dropout(x)
+        return self.fc2(x)
+
+class TransformerBlock(nn.Module):
+    def __init__(self, embed_dim, num_heads):
+        super().__init__()
+        self.attn = MultiHeadAttention(embed_dim, num_heads)
+        self.ffn = FeedForward(embed_dim, embed_dim * 4)
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.norm2 = nn.LayerNorm(embed_dim)
+        self.dropout = nn.Dropout(0.1)
+    def forward(self, x):
+        x = x + self.dropout(self.attn(self.norm1(x)))
+        x = x + self.dropout(self.ffn(self.norm2(x)))
+        return x
+
+class VisionTransformer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.num_patches = (IMG_SIZE // PATCH_SIZE) ** 2
+        self.patch_embed = nn.Conv2d(IN_CHANNELS, EMBED_DIM, kernel_size=PATCH_SIZE, stride=PATCH_SIZE)
+        self.class_token = nn.Parameter(torch.randn(1, 1, EMBED_DIM))
+        self.pos_encoding = PositionalEncoding(EMBED_DIM, self.num_patches)
+        self.transformer = nn.Sequential(*[TransformerBlock(EMBED_DIM, NUM_HEADS) for _ in range(DEPTH)])
+        self.norm = nn.LayerNorm(EMBED_DIM)
+        self.fc_out = nn.Linear(EMBED_DIM, NUM_CLASSES)
+    def forward(self, x):
+        N = x.shape[0]
+        x = self.patch_embed(x).flatten(2).transpose(1, 2)
+        class_tokens = self.class_token.expand(N, -1, -1)
+        x = torch.cat([class_tokens, x], dim=1)
+        x += self.pos_encoding.pos_emb
+        x = self.transformer(x)
+        return self.fc_out(self.norm(x[:, 0, :]))
+
+
+model = VisionTransformer().to(DEVICE)
+optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+
+
+
+print(f"训练设备：{DEVICE} | 训练轮数：{EPOCHS} | 批次大小：{BATCH_SIZE}")
+print(f"训练数据：真实MNIST手写数字 | 图像尺寸：{IMG_SIZE}x{IMG_SIZE} 灰度图")
+
+
+model.train()
+for epoch in range(EPOCHS):
+    total_loss = 0.0
+    total_steps = 0
+    for imgs, labs in train_loader:
+        imgs, labs = imgs.to(DEVICE), labs.to(DEVICE)
+        outputs = model(imgs)
+        loss = F.cross_entropy(outputs, labs)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        total_loss += loss.item()
+        total_steps += 1
+    avg_loss = total_loss / total_steps
+    print(f"第 {epoch+1}/{EPOCHS} 轮 平均训练损失: {avg_loss:.4f}")
+
+
+
+print("训练完成，开始预测")
+
+model.eval()
+
+
+rand_idx = torch.randint(0, len(train_dataset), (1,)).item()
+test_img, true_label = train_dataset[rand_idx]
+test_img = test_img.unsqueeze(0).to(DEVICE)  
+
+
+img_show = test_img.squeeze().cpu().numpy()
+img_show = (img_show * 0.3081 + 0.1307).clip(0, 1)
+
+
+plt.imsave('mnist_true_digit.png', img_show, cmap='gray')
+plt.figure(figsize=(3,3))
+plt.imshow(img_show, cmap='gray')
+plt.axis('off')
+plt.show()
+
+
+with torch.no_grad():
+    pred_logits = model(test_img)
+pred_digit = torch.argmax(pred_logits, dim=1).item()
+pred_prob = F.softmax(pred_logits, dim=1).cpu().numpy()[0].round(3)
+
+
+print(f"📌 真实数字：{true_label}")
+print(f"📌 预测数字：{pred_digit}")
+print(f"📌 预测置信度：{pred_prob[pred_digit]:.2%}")
+print(f"📌 所有数字概率：{pred_prob}")
